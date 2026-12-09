@@ -14,7 +14,7 @@ from typing import Optional
 import unicodedata
 from typing import List
 
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 
 app = FastAPI(title="Pre-Launch Checker")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -33,9 +33,13 @@ ADOBE_DOMAIN_PAT = re.compile(
     re.IGNORECASE,
 )
 ADOBE_PREVIEW_PAT = re.compile(
-    r"[^/\?#]*preview[^/\?#]*\.(jpg|jpeg|png|webp|gif|svg)",
+    r"preview[^/\s\"'?#&=,]*\.(?:jpe?g|png|webp|gif|svg|avif)\b",
     re.IGNORECASE,
 )
+URL_TOKEN_PAT = re.compile(r"[^\s\"'<>,\[\]{}()]+")
+ADOBE_SKIP_TAGS = {"a", "link", "script", "iframe", "form", "area", "base"}
+ADOBE_SKIP_ATTRS = {"href"}
+
 
 def make_session():
     s = rq.Session()
@@ -113,34 +117,58 @@ def filename_from_url(url):
     path = urlparse(url).path
     return path.split("/")[-1] if "/" in path else path
 
+def adobe_image_key(img_url):
+    """Liefert einen Schlüssel pro Bild, z. B. 'adobestock_2086081629_preview'.
+    Entfernt den Cache-Hash (-8e869ef6) und die Dateiendung, damit Varianten
+    desselben Bildes zusammenfallen."""
+    m = re.search(
+        r"[^/\s\"'?#&=,]*preview[^/\s\"'?#&=,]*\.(?:jpe?g|png|webp|gif|svg|avif)\b",
+        img_url,
+        re.IGNORECASE,
+    )
+    if not m:
+        return img_url
+    name = m.group(0).lower()
+    name = re.sub(r"-[0-9a-f]{6,12}(\.[a-z]+)$", r"\1", name)
+    name = re.sub(r"\.[a-z]+$", "", name)
+    return name
+
 def check_adobe_preview(html, url):
     hits = []
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.find_all(["img", "source"]):
-        for attr in ["src", "data-src", "srcset"]:
-            val = tag.get(attr, "")
-            if not val:
+    # Alle Tags prüfen, nicht nur img/source: so werden auch Hintergrundbilder
+    # (div mit data-src / data-sources), srcset und style-Attribute erfasst
+    for tag in soup.find_all(True):
+        if tag.name in ADOBE_SKIP_TAGS:
+            continue
+        for attr, val in tag.attrs.items():
+            if attr.lower() in ADOBE_SKIP_ATTRS:
                 continue
-            candidates = [v.strip().split(" ")[0] for v in val.split(",")]
-            for candidate in candidates:
-                if not candidate:
-                    continue
-                abs_url = normalize(url, candidate) or candidate
-                fname = filename_from_url(abs_url)
-                is_adobe_domain = bool(ADOBE_DOMAIN_PAT.search(abs_url))
-                is_preview_name = bool(ADOBE_PREVIEW_PAT.search(fname))
-                if is_adobe_domain or is_preview_name:
+            for raw in (val if isinstance(val, list) else [val]):
+                # JSON-escapte Slashes (\/) normalisieren
+                text = str(raw).replace("\\/", "/")
+                for token in URL_TOKEN_PAT.findall(text):
+                    is_adobe_domain = bool(ADOBE_DOMAIN_PAT.search(token))
+                    is_preview_name = bool(ADOBE_PREVIEW_PAT.search(token))
+                    if not (is_adobe_domain or is_preview_name):
+                        continue
                     reason = []
                     if is_adobe_domain:
                         reason.append("Adobe/Fotolia-Domain")
                     if is_preview_name:
                         reason.append('Dateiname enthält "preview"')
-                    hits.append({"img_url": abs_url[:300], "reason": ", ".join(reason), "tag": tag.name})
+                    abs_url = normalize(url, token) or token
+                    hits.append({
+                        "img_url": abs_url[:300],
+                        "reason": ", ".join(reason),
+                        "tag": tag.name,
+                    })
     seen = set()
     unique = []
     for h in hits:
-        if h["img_url"] not in seen:
-            seen.add(h["img_url"])
+        key = adobe_image_key(h["img_url"])
+        if key not in seen:
+            seen.add(key)
             unique.append(h)
     return unique[:30]
 
